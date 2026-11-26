@@ -67,9 +67,9 @@
     ];
 
     const DEFAULT_EXPENSES = [
-      { id: 'exp-1', concept: 'Pasaje colectivo Córdoba - Flores (Ida/Vuelta)', amount: 110000, category: 'Viaje', notes: 'Servicio semicama' },
-      { id: 'exp-2', concept: 'Bultos de consorcio en colectivo', amount: 20000, category: 'Transporte', notes: 'Bolsas reforzadas' },
-      { id: 'exp-3', concept: 'Viáticos y comida del día', amount: 30000, category: 'Comida', notes: 'Almuerzo y café' }
+      { id: 'exp-1', concept: 'Pasaje colectivo Córdoba - Flores (Ida/Vuelta)', amount: 110000, category: 'Viaje', notes: 'Servicio semicama', order: 0 },
+      { id: 'exp-2', concept: 'Bultos de consorcio en colectivo', amount: 20000, category: 'Transporte', notes: 'Bolsas reforzadas', order: 1 },
+      { id: 'exp-3', concept: 'Viáticos y comida del día', amount: 30000, category: 'Comida', notes: 'Almuerzo y café', order: 2 }
     ];
 
     function App() {
@@ -94,6 +94,12 @@
       const [selectedCategory, setSelectedCategory] = useState('All');
       const [selectedStatus, setSelectedStatus] = useState('All');
       const [expandedStockRows, setExpandedStockRows] = useState({});
+
+      // Drag & Drop State
+      const [draggedProdIndex, setDraggedProdIndex] = useState(null);
+      const [dragOverProdIndex, setDragOverProdIndex] = useState(null);
+      const [draggedExpIndex, setDraggedExpIndex] = useState(null);
+      const [dragOverExpIndex, setDragOverExpIndex] = useState(null);
 
       // Modals
       const [isProductModalOpen, setIsProductModalOpen] = useState(false);
@@ -159,20 +165,26 @@
 
       const handleLogout = () => auth.signOut();
 
-      // --- FIRESTORE LISTENERS ---
+      // --- FIRESTORE LISTENERS (CON ORDENAMIENTO) ---
       useEffect(() => {
         if (!user) return;
+
+        const sortByOrder = (a, b) => {
+          const orderA = a.order !== undefined ? a.order : (a.createdAt ? new Date(a.createdAt).getTime() : 9999999999999);
+          const orderB = b.order !== undefined ? b.order : (b.createdAt ? new Date(b.createdAt).getTime() : 9999999999999);
+          return orderA - orderB;
+        };
 
         const unsubProducts = db.collection('products').onSnapshot(snap => {
           const list = [];
           snap.forEach(doc => list.push({ id: doc.id, ...doc.data() }));
-          setProducts(list);
+          setProducts(list.sort(sortByOrder));
         });
 
         const unsubExpenses = db.collection('expenses').onSnapshot(snap => {
           const list = [];
           snap.forEach(doc => list.push({ id: doc.id, ...doc.data() }));
-          if (list.length > 0) setExpenses(list);
+          if (list.length > 0) setExpenses(list.sort(sortByOrder));
         });
 
         const unsubSales = db.collection('sales').onSnapshot(snap => {
@@ -208,6 +220,61 @@
         } catch (e) {
           console.error("Error config:", e);
         }
+      };
+
+      // --- DRAG & DROP HANDLERS ---
+      const canDragProducts = searchTerm === '' && selectedCategory === 'All' && selectedStatus === 'All' && activeTab === 'inventory';
+
+      const handleProductDrop = async (targetIndex) => {
+        if (draggedProdIndex === null || draggedProdIndex === targetIndex) {
+          setDraggedProdIndex(null);
+          setDragOverProdIndex(null);
+          return;
+        }
+        const reordered = [...products];
+        const [movedItem] = reordered.splice(draggedProdIndex, 1);
+        reordered.splice(targetIndex, 0, movedItem);
+
+        // Actualización visual inmediata
+        const updatedWithOrder = reordered.map((item, idx) => ({ ...item, order: idx }));
+        setProducts(updatedWithOrder);
+        setDraggedProdIndex(null);
+        setDragOverProdIndex(null);
+
+        // Guardar nuevo orden en Firebase
+        const batch = db.batch();
+        updatedWithOrder.forEach((item, idx) => {
+          const ref = db.collection('products').doc(item.id);
+          batch.update(ref, { order: idx });
+        });
+        await batch.commit();
+      };
+
+      const handleExpenseDrop = async (targetIndex) => {
+        if (draggedExpIndex === null || draggedExpIndex === targetIndex) {
+          setDraggedExpIndex(null);
+          setDragOverExpIndex(null);
+          return;
+        }
+        const reordered = [...expenses];
+        const [movedItem] = reordered.splice(draggedExpIndex, 1);
+        reordered.splice(targetIndex, 0, movedItem);
+
+        // Actualización visual inmediata
+        const updatedWithOrder = reordered.map((item, idx) => ({ ...item, order: idx }));
+        setExpenses(updatedWithOrder);
+        setDraggedExpIndex(null);
+        setDragOverExpIndex(null);
+
+        // Guardar nuevo orden en Firebase
+        const batch = db.batch();
+        updatedWithOrder.forEach((item, idx) => {
+          if (!item.id.startsWith('exp-')) {
+            const ref = db.collection('expenses').doc(item.id);
+            batch.update(ref, { order: idx });
+          }
+        });
+        await batch.commit();
       };
 
       // --- CALCULATIONS ---
@@ -369,6 +436,9 @@
         const { costReal, suggested } = calculateCosts(floresNum, markupNum);
         const finalPriceNum = prodForm.finalPrice !== '' ? parseFloat(prodForm.finalPrice) : suggested;
 
+        // Calcular siguiente número de orden para agregar al final
+        const maxOrder = products.reduce((max, p) => Math.max(max, p.order !== undefined ? p.order : -1), -1);
+
         const itemData = {
           name: prodForm.name,
           category: prodForm.category,
@@ -377,7 +447,9 @@
           priceSuggested: suggested,
           finalPrice: finalPriceNum,
           notes: prodForm.notes || '',
-          variants: prodForm.variants.map(v => ({ color: v.color, size: v.size, quantity: parseInt(v.quantity) || 0 }))
+          variants: prodForm.variants.map(v => ({ color: v.color, size: v.size, quantity: parseInt(v.quantity) || 0 })),
+          order: editingProduct ? (editingProduct.order !== undefined ? editingProduct.order : maxOrder + 1) : maxOrder + 1,
+          createdAt: editingProduct?.createdAt || new Date().toISOString()
         };
 
         if (editingProduct) {
@@ -416,7 +488,7 @@
         setIsQuickStockModalOpen(false);
       };
 
-      // --- FUNCIONES DE VENTAS (REGISTRAR, EDITAR Y ELIMINAR CON DEVOLUCIÓN DE STOCK) ---
+      // --- FUNCIONES DE VENTAS ---
       const handleConfirmSale = async (e) => {
         e.preventDefault();
         if (!activeSellProduct) return;
@@ -427,9 +499,8 @@
         const realCostCba = Math.round(flores * (1 + globalLogisticsPct / 100));
 
         if (editingSale) {
-          // Edición de venta existente
           const oldQty = parseInt(editingSale.quantitySold) || 0;
-          const qtyDiff = qtyToSell - oldQty; // Positivo si vendió más, negativo si vendió menos
+          const qtyDiff = qtyToSell - oldQty;
 
           const updatedVariants = activeSellProduct.variants.map(v => {
             if (v.color === editingSale.color && v.size === editingSale.size) {
@@ -449,7 +520,6 @@
 
           setEditingSale(null);
         } else {
-          // Venta Nueva
           const variant = activeSellProduct.variants[selectedSellVariantIndex];
           const updatedVariants = activeSellProduct.variants.map((v, i) => i === selectedSellVariantIndex ? { ...v, quantity: v.quantity - qtyToSell } : v);
 
@@ -523,8 +593,18 @@
 
       const handleSaveExpense = async (e) => {
         e.preventDefault();
-        const data = { concept: expenseForm.concept, amount: parseFloat(expenseForm.amount), category: expenseForm.category, notes: expenseForm.notes };
-        if (editingExpense) {
+        const maxOrder = expenses.reduce((max, item) => Math.max(max, item.order !== undefined ? item.order : -1), -1);
+
+        const data = { 
+          concept: expenseForm.concept, 
+          amount: parseFloat(expenseForm.amount), 
+          category: expenseForm.category, 
+          notes: expenseForm.notes,
+          order: editingExpense ? (editingExpense.order !== undefined ? editingExpense.order : maxOrder + 1) : maxOrder + 1,
+          createdAt: editingExpense?.createdAt || new Date().toISOString()
+        };
+
+        if (editingExpense && !editingExpense.id.startsWith('exp-')) {
           await db.collection('expenses').doc(editingExpense.id).update(data);
         } else {
           await db.collection('expenses').add(data);
@@ -533,6 +613,10 @@
       };
 
       const handleDeleteExpense = async (id) => {
+        if (id.startsWith('exp-')) {
+          setExpenses(prev => prev.filter(e => e.id !== id));
+          return;
+        }
         await db.collection('expenses').doc(id).delete();
       };
 
@@ -682,20 +766,26 @@
               </div>
             )}
 
-            {/* TAB: INVENTORY & STOCK ONLY */}
+            {/* TAB: INVENTORY & STOCK ONLY (CON ARRASTRAR Y SOLTAR) */}
             {(activeTab === 'inventory' || activeTab === 'stock_only') && (
               <div className="space-y-4">
-                <div className="flex gap-2 flex-wrap items-center bg-white p-4 border rounded-2xl">
-                  <input type="text" placeholder="Buscar prenda o color..." value={searchTerm} onChange={e => setSearchTerm(e.target.value)} className="h-10 px-3 border rounded-xl text-xs w-64" />
-                  <select value={selectedCategory} onChange={e => setSelectedCategory(e.target.value)} className="h-10 px-3 border rounded-xl text-xs">
-                    <option value="All">Todas las Categorías</option>
-                    {categories.map((c, i) => <option key={i} value={c}>{c}</option>)}
-                  </select>
+                <div className="flex gap-2 flex-wrap items-center justify-between bg-white p-4 border rounded-2xl">
+                  <div className="flex gap-2 flex-wrap items-center">
+                    <input type="text" placeholder="Buscar prenda o color..." value={searchTerm} onChange={e => setSearchTerm(e.target.value)} className="h-10 px-3 border rounded-xl text-xs w-64" />
+                    <select value={selectedCategory} onChange={e => setSelectedCategory(e.target.value)} className="h-10 px-3 border rounded-xl text-xs">
+                      <option value="All">Todas las Categorías</option>
+                      {categories.map((c, i) => <option key={i} value={c}>{c}</option>)}
+                    </select>
+                  </div>
+                  {canDragProducts && products.length > 1 && (
+                    <span className="text-[11px] text-stone-400 italic">💡 Podés arrastrar las filas desde el ícono ⋮⋮ para reordenarlas</span>
+                  )}
                 </div>
                 <div className="bg-white border border-stone-200 rounded-2xl overflow-hidden shadow-sm">
                   <table className="w-full text-left text-xs">
                     <thead>
                       <tr className="border-b bg-[#F9F6F0] text-stone-600 font-medium">
+                        {canDragProducts && <th className="py-3 pl-3 pr-1 w-8"></th>}
                         <th className="py-3 px-4">Prenda / Categoría / Notas</th>
                         <th className="py-3 px-3">Variantes & Talles</th>
                         <th className="py-3 px-3 text-center">Stock Total</th>
@@ -707,18 +797,37 @@
                     </thead>
                     <tbody className="divide-y divide-stone-100">
                       {filteredProducts.length === 0 ? (
-                        <tr><td colSpan="7" className="py-8 text-center text-stone-400">No hay prendas registradas.</td></tr>
+                        <tr><td colSpan={canDragProducts ? 8 : 7} className="py-8 text-center text-stone-400">No hay prendas registradas.</td></tr>
                       ) : (
-                        filteredProducts.map(product => {
+                        filteredProducts.map((product, index) => {
                           const flores = parseFloat(product.costFlores) || 0;
                           const realCostCba = Math.round(flores * (1 + globalLogisticsPct / 100));
                           const finalPrice = parseFloat(product.finalPrice) || product.priceSuggested || 0;
                           const totalStock = getProductStockTotal(product);
                           const isExpanded = expandedStockRows[product.id];
+                          const isDragging = draggedProdIndex === index;
+                          const isDragOver = dragOverProdIndex === index;
 
                           return (
                             <React.Fragment key={product.id}>
-                              <tr className="h-14 hover:bg-stone-50">
+                              <tr 
+                                draggable={canDragProducts}
+                                onDragStart={() => canDragProducts && setDraggedProdIndex(index)}
+                                onDragOver={(e) => {
+                                  if (!canDragProducts) return;
+                                  e.preventDefault();
+                                  setDragOverProdIndex(index);
+                                }}
+                                onDragLeave={() => setDragOverProdIndex(null)}
+                                onDrop={() => canDragProducts && handleProductDrop(index)}
+                                onDragEnd={() => { setDraggedProdIndex(null); setDragOverProdIndex(null); }}
+                                className={`h-14 transition-colors ${isDragging ? 'opacity-40 bg-amber-50' : 'hover:bg-stone-50'} ${isDragOver ? 'border-t-2 border-amber-700 bg-amber-50/50' : ''}`}
+                              >
+                                {canDragProducts && (
+                                  <td className="py-3 pl-3 pr-1 text-stone-400 cursor-grab active:cursor-grabbing select-none text-base" title="Arrastrar para reordenar">
+                                    ⋮⋮
+                                  </td>
+                                )}
                                 <td className="py-3 px-4">
                                   <div className="font-semibold text-stone-900">{product.name}</div>
                                   <div className="text-[10px] text-stone-400">{product.category}</div>
@@ -759,7 +868,7 @@
                               </tr>
                               {isExpanded && (
                                 <tr className="bg-stone-50/50">
-                                  <td colSpan="7" className="p-3">
+                                  <td colSpan={canDragProducts ? 8 : 7} className="p-3">
                                     <div className="text-[11px] font-semibold text-amber-900 mb-1">Detalle por variante:</div>
                                     <div className="flex gap-2 flex-wrap">
                                       {(product.variants || []).map((v, i) => (
@@ -809,17 +918,21 @@
               </div>
             )}
 
-            {/* TAB: EXPENSES */}
+            {/* TAB: EXPENSES (CON ARRASTRAR Y SOLTAR) */}
             {activeTab === 'expenses' && (
               <div className="space-y-4">
                 <div className="flex justify-between items-center bg-white p-4 border rounded-2xl">
-                  <h3 className="font-bold text-stone-900 text-sm">Gastos de Viaje y Logística</h3>
+                  <div>
+                    <h3 className="font-bold text-stone-900 text-sm">Gastos de Viaje y Logística</h3>
+                    <span className="text-[11px] text-stone-400">💡 Arrastrá las filas desde ⋮⋮ para cambiar el orden</span>
+                  </div>
                   <button onClick={() => openExpenseModal()} className="px-4 py-2 bg-amber-900 text-white text-xs font-bold rounded-xl">+ Cargar Gasto</button>
                 </div>
                 <div className="bg-white border rounded-2xl overflow-hidden shadow-sm">
                   <table className="w-full text-left text-xs">
                     <thead>
                       <tr className="border-b bg-[#F9F6F0] text-stone-600 font-medium">
+                        <th className="py-3 pl-3 pr-1 w-8"></th>
                         <th className="py-3 px-4">Concepto</th>
                         <th className="py-3 px-3">Rubro</th>
                         <th className="py-3 px-3">Notas</th>
@@ -828,18 +941,38 @@
                       </tr>
                     </thead>
                     <tbody className="divide-y">
-                      {expenses.map(e => (
-                        <tr key={e.id} className="h-12">
-                          <td className="py-3 px-4 font-semibold">{e.concept}</td>
-                          <td className="py-3 px-3">{e.category}</td>
-                          <td className="py-3 px-3 text-stone-400">{e.notes || '-'}</td>
-                          <td className="py-3 px-4 text-right font-mono font-bold text-amber-900">${parseFloat(e.amount).toLocaleString('es-AR')}</td>
-                          <td className="py-3 px-4 text-right">
-                            <button onClick={() => openExpenseModal(e)} className="p-1.5 bg-stone-100 rounded mr-1">✏️</button>
-                            <button onClick={() => handleDeleteExpense(e.id)} className="p-1.5 bg-rose-50 text-rose-600 rounded">🗑️</button>
-                          </td>
-                        </tr>
-                      ))}
+                      {expenses.map((e, index) => {
+                        const isDragging = draggedExpIndex === index;
+                        const isDragOver = dragOverExpIndex === index;
+
+                        return (
+                          <tr 
+                            key={e.id} 
+                            draggable
+                            onDragStart={() => setDraggedExpIndex(index)}
+                            onDragOver={(ev) => {
+                              ev.preventDefault();
+                              setDragOverExpIndex(index);
+                            }}
+                            onDragLeave={() => setDragOverExpIndex(null)}
+                            onDrop={() => handleExpenseDrop(index)}
+                            onDragEnd={() => { setDraggedExpIndex(null); setDragOverExpIndex(null); }}
+                            className={`h-12 transition-colors ${isDragging ? 'opacity-40 bg-amber-50' : 'hover:bg-stone-50'} ${isDragOver ? 'border-t-2 border-amber-700 bg-amber-50/50' : ''}`}
+                          >
+                            <td className="py-3 pl-3 pr-1 text-stone-400 cursor-grab active:cursor-grabbing select-none text-base" title="Arrastrar para reordenar">
+                              ⋮⋮
+                            </td>
+                            <td className="py-3 px-4 font-semibold">{e.concept}</td>
+                            <td className="py-3 px-3">{e.category}</td>
+                            <td className="py-3 px-3 text-stone-400">{e.notes || '-'}</td>
+                            <td className="py-3 px-4 text-right font-mono font-bold text-amber-900">${parseFloat(e.amount).toLocaleString('es-AR')}</td>
+                            <td className="py-3 px-4 text-right">
+                              <button onClick={() => openExpenseModal(e)} className="p-1.5 bg-stone-100 rounded mr-1">✏️</button>
+                              <button onClick={() => handleDeleteExpense(e.id)} className="p-1.5 bg-rose-50 text-rose-600 rounded">🗑️</button>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1010,10 +1143,20 @@
           {isExpenseModalOpen && (
             <div className="fixed inset-0 bg-stone-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
               <div className="bg-white rounded-2xl p-6 w-full max-w-md space-y-4 shadow-xl text-xs">
-                <h3 className="font-bold text-stone-900 text-sm">Cargar Gasto de Viaje</h3>
+                <h3 className="font-bold text-stone-900 text-sm">{editingExpense ? 'Editar Gasto' : 'Cargar Gasto de Viaje'}</h3>
                 <form onSubmit={handleSaveExpense} className="space-y-3">
                   <input type="text" placeholder="Concepto (ej: Pasajes)" required value={expenseForm.concept} onChange={e => setExpenseForm({...expenseForm, concept: e.target.value})} className="w-full h-11 px-3 border rounded-xl" />
-                  <input type="number" placeholder="Importe ($)" required value={expenseForm.amount} onChange={e => setExpenseForm({...expenseForm, amount: e.target.value})} className="w-full h-11 px-3 border rounded-xl font-bold text-amber-900" />
+                  <div className="grid grid-cols-2 gap-2">
+                    <input type="number" placeholder="Importe ($)" required value={expenseForm.amount} onChange={e => setExpenseForm({...expenseForm, amount: e.target.value})} className="w-full h-11 px-3 border rounded-xl font-bold text-amber-900" />
+                    <select value={expenseForm.category} onChange={e => setExpenseForm({...expenseForm, category: e.target.value})} className="w-full h-11 px-3 border rounded-xl">
+                      <option value="Viaje">Viaje</option>
+                      <option value="Transporte">Transporte</option>
+                      <option value="Comida">Comida</option>
+                      <option value="Packaging">Packaging</option>
+                      <option value="Inversión">Inversión</option>
+                      <option value="Otros">Otros</option>
+                    </select>
+                  </div>
                   <input type="text" placeholder="Notas (opcional)" value={expenseForm.notes} onChange={e => setExpenseForm({...expenseForm, notes: e.target.value})} className="w-full h-11 px-3 border rounded-xl" />
                   <div className="flex justify-end gap-2">
                     <button type="button" onClick={() => setIsExpenseModalOpen(false)} className="px-4 py-2 rounded-xl bg-stone-100">Cancelar</button>
