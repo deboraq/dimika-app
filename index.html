@@ -86,14 +86,26 @@
       const [categories, setCategories] = useState(DEFAULT_CATEGORIES);
       const [customColors, setCustomColors] = useState(DEFAULT_COLORS);
 
-      // Flete fijo persistente (ya no se sobrescribe solo al recargar o vender)
       const [globalLogisticsPct, setGlobalLogisticsPct] = useState(25.0);
 
       const [activeTab, setActiveTab] = useState('dashboard');
+
+      // Filtros y ordenamiento: Inventario / Stock
       const [searchTerm, setSearchTerm] = useState('');
       const [selectedCategory, setSelectedCategory] = useState('All');
       const [selectedStatus, setSelectedStatus] = useState('All');
+      const [productSortBy, setProductSortBy] = useState('manual');
       const [expandedStockRows, setExpandedStockRows] = useState({});
+
+      // Filtros y ordenamiento: Gastos
+      const [expenseSearch, setExpenseSearch] = useState('');
+      const [selectedExpenseCategory, setSelectedExpenseCategory] = useState('All');
+      const [expenseSortBy, setExpenseSortBy] = useState('manual');
+
+      // Filtros y ordenamiento: Ventas
+      const [salesSearch, setSalesSearch] = useState('');
+      const [selectedPaymentMethod, setSelectedPaymentMethod] = useState('All');
+      const [salesSortBy, setSalesSortBy] = useState('date_desc');
 
       // Drag & Drop State
       const [draggedProdIndex, setDraggedProdIndex] = useState(null);
@@ -224,57 +236,6 @@
         }
       };
 
-      // --- DRAG & DROP HANDLERS ---
-      const canDragProducts = searchTerm === '' && selectedCategory === 'All' && selectedStatus === 'All' && activeTab === 'inventory';
-
-      const handleProductDrop = async (targetIndex) => {
-        if (draggedProdIndex === null || draggedProdIndex === targetIndex) {
-          setDraggedProdIndex(null);
-          setDragOverProdIndex(null);
-          return;
-        }
-        const reordered = [...products];
-        const [movedItem] = reordered.splice(draggedProdIndex, 1);
-        reordered.splice(targetIndex, 0, movedItem);
-
-        const updatedWithOrder = reordered.map((item, idx) => ({ ...item, order: idx }));
-        setProducts(updatedWithOrder);
-        setDraggedProdIndex(null);
-        setDragOverProdIndex(null);
-
-        const batch = db.batch();
-        updatedWithOrder.forEach((item, idx) => {
-          const ref = db.collection('products').doc(item.id);
-          batch.update(ref, { order: idx });
-        });
-        await batch.commit();
-      };
-
-      const handleExpenseDrop = async (targetIndex) => {
-        if (draggedExpIndex === null || draggedExpIndex === targetIndex) {
-          setDraggedExpIndex(null);
-          setDragOverExpIndex(null);
-          return;
-        }
-        const reordered = [...expenses];
-        const [movedItem] = reordered.splice(draggedExpIndex, 1);
-        reordered.splice(targetIndex, 0, movedItem);
-
-        const updatedWithOrder = reordered.map((item, idx) => ({ ...item, order: idx }));
-        setExpenses(updatedWithOrder);
-        setDraggedExpIndex(null);
-        setDragOverExpIndex(null);
-
-        const batch = db.batch();
-        updatedWithOrder.forEach((item, idx) => {
-          if (!item.id.startsWith('exp-')) {
-            const ref = db.collection('expenses').doc(item.id);
-            batch.update(ref, { order: idx });
-          }
-        });
-        await batch.commit();
-      };
-
       // --- CALCULATIONS ---
       const totalLogisticsCost = useMemo(() => expenses.reduce((acc, curr) => acc + (parseFloat(curr.amount) || 0), 0), [expenses]);
       const totalFloresCost = useMemo(() => {
@@ -284,7 +245,6 @@
         }, 0);
       }, [products]);
 
-      // Botón opcional para sugerir flete según gastos / inversión actual
       const suggestLogisticsFromExpenses = () => {
         if (totalFloresCost > 0 && totalLogisticsCost > 0) {
           const suggested = parseFloat(((totalLogisticsCost / totalFloresCost) * 100).toFixed(1));
@@ -358,6 +318,200 @@
       const getProductStockTotal = (p) => (p.variants || []).reduce((sum, v) => sum + (parseInt(v.quantity) || 0), 0);
       const toggleRowExpansion = (id) => setExpandedStockRows(prev => ({ ...prev, [id]: !prev[id] }));
 
+      // --- FILTROS Y ORDENAMIENTO: INVENTARIO / STOCK ---
+      const canDragProducts = (
+        searchTerm.trim() === '' &&
+        selectedCategory === 'All' &&
+        selectedStatus === 'All' &&
+        productSortBy === 'manual' &&
+        activeTab === 'inventory'
+      );
+
+      const filteredProducts = useMemo(() => {
+        const q = searchTerm.trim().toLowerCase();
+        const filtered = products.filter(p => {
+          const variantsText = (p.variants || []).map(v => `${v.color || ''} ${v.size || ''}`).join(' ').toLowerCase();
+          const searchMatch = (
+            !q ||
+            p.name?.toLowerCase().includes(q) ||
+            p.category?.toLowerCase().includes(q) ||
+            p.notes?.toLowerCase().includes(q) ||
+            variantsText.includes(q)
+          );
+          const catMatch = selectedCategory === 'All' || p.category === selectedCategory;
+          const totalStock = getProductStockTotal(p);
+
+          let stockMatch = true;
+          if (activeTab === 'stock_only') {
+            stockMatch = totalStock > 0;
+          } else if (selectedStatus === 'available') {
+            stockMatch = totalStock > 0;
+          } else if (selectedStatus === 'sold_out') {
+            stockMatch = totalStock === 0;
+          }
+
+          return searchMatch && catMatch && stockMatch;
+        });
+
+        const sorted = [...filtered];
+        sorted.sort((a, b) => {
+          const stockA = getProductStockTotal(a);
+          const stockB = getProductStockTotal(b);
+          const floresA = parseFloat(a.costFlores) || 0;
+          const floresB = parseFloat(b.costFlores) || 0;
+          const cbaA = floresA * (1 + globalLogisticsPct / 100);
+          const cbaB = floresB * (1 + globalLogisticsPct / 100);
+          const priceA = parseFloat(a.finalPrice) || parseFloat(a.priceSuggested) || 0;
+          const priceB = parseFloat(b.finalPrice) || parseFloat(b.priceSuggested) || 0;
+
+          switch (productSortBy) {
+            case 'name_asc': return (a.name || '').localeCompare(b.name || '', 'es');
+            case 'name_desc': return (b.name || '').localeCompare(a.name || '', 'es');
+            case 'stock_desc': return stockB - stockA;
+            case 'stock_asc': return stockA - stockB;
+            case 'flores_desc': return floresB - floresA;
+            case 'flores_asc': return floresA - floresB;
+            case 'cba_desc': return cbaB - cbaA;
+            case 'cba_asc': return cbaA - cbaB;
+            case 'price_desc': return priceB - priceA;
+            case 'price_asc': return priceA - priceB;
+            case 'manual':
+            default: {
+              const orderA = a.order !== undefined ? a.order : 9999999999999;
+              const orderB = b.order !== undefined ? b.order : 9999999999999;
+              return orderA - orderB;
+            }
+          }
+        });
+
+        return sorted;
+      }, [products, searchTerm, selectedCategory, selectedStatus, activeTab, productSortBy, globalLogisticsPct]);
+
+      // --- FILTROS Y ORDENAMIENTO: GASTOS ---
+      const canDragExpenses = (
+        expenseSearch.trim() === '' &&
+        selectedExpenseCategory === 'All' &&
+        expenseSortBy === 'manual'
+      );
+
+      const filteredExpenses = useMemo(() => {
+        const q = expenseSearch.trim().toLowerCase();
+        const filtered = expenses.filter(e => {
+          const matchText = (
+            !q ||
+            e.concept?.toLowerCase().includes(q) ||
+            e.notes?.toLowerCase().includes(q) ||
+            e.category?.toLowerCase().includes(q)
+          );
+          const matchCat = selectedExpenseCategory === 'All' || e.category === selectedExpenseCategory;
+          return matchText && matchCat;
+        });
+
+        const sorted = [...filtered];
+        sorted.sort((a, b) => {
+          const amtA = parseFloat(a.amount) || 0;
+          const amtB = parseFloat(b.amount) || 0;
+          switch (expenseSortBy) {
+            case 'amount_desc': return amtB - amtA;
+            case 'amount_asc': return amtA - amtB;
+            case 'concept_asc': return (a.concept || '').localeCompare(b.concept || '', 'es');
+            case 'manual':
+            default: {
+              const orderA = a.order !== undefined ? a.order : 9999999999999;
+              const orderB = b.order !== undefined ? b.order : 9999999999999;
+              return orderA - orderB;
+            }
+          }
+        });
+        return sorted;
+      }, [expenses, expenseSearch, selectedExpenseCategory, expenseSortBy]);
+
+      // --- FILTROS Y ORDENAMIENTO: VENTAS ---
+      const filteredSales = useMemo(() => {
+        const q = salesSearch.trim().toLowerCase();
+        const filtered = salesHistory.filter(s => {
+          const variantStr = `${s.color || ''} ${s.size || ''}`.toLowerCase();
+          const matchText = (
+            !q ||
+            s.productName?.toLowerCase().includes(q) ||
+            s.category?.toLowerCase().includes(q) ||
+            s.notes?.toLowerCase().includes(q) ||
+            variantStr.includes(q)
+          );
+          const matchPay = selectedPaymentMethod === 'All' || (s.paymentMethod || 'Efectivo') === selectedPaymentMethod;
+          return matchText && matchPay;
+        });
+
+        const sorted = [...filtered];
+        sorted.sort((a, b) => {
+          const totalA = (parseFloat(a.salePrice) || 0) * (parseInt(a.quantitySold) || 1);
+          const totalB = (parseFloat(b.salePrice) || 0) * (parseInt(b.quantitySold) || 1);
+          const qtyA = parseInt(a.quantitySold) || 1;
+          const qtyB = parseInt(b.quantitySold) || 1;
+          const dateA = new Date(a.soldAt).getTime() || 0;
+          const dateB = new Date(b.soldAt).getTime() || 0;
+
+          switch (salesSortBy) {
+            case 'date_asc': return dateA - dateB;
+            case 'total_desc': return totalB - totalA;
+            case 'total_asc': return totalA - totalB;
+            case 'qty_desc': return qtyB - qtyA;
+            case 'date_desc':
+            default: return dateB - dateA;
+          }
+        });
+        return sorted;
+      }, [salesHistory, salesSearch, selectedPaymentMethod, salesSortBy]);
+
+      // --- DRAG & DROP HANDLERS ---
+      const handleProductDrop = async (targetIndex) => {
+        if (draggedProdIndex === null || draggedProdIndex === targetIndex) {
+          setDraggedProdIndex(null);
+          setDragOverProdIndex(null);
+          return;
+        }
+        const reordered = [...products];
+        const [movedItem] = reordered.splice(draggedProdIndex, 1);
+        reordered.splice(targetIndex, 0, movedItem);
+
+        const updatedWithOrder = reordered.map((item, idx) => ({ ...item, order: idx }));
+        setProducts(updatedWithOrder);
+        setDraggedProdIndex(null);
+        setDragOverProdIndex(null);
+
+        const batch = db.batch();
+        updatedWithOrder.forEach((item, idx) => {
+          const ref = db.collection('products').doc(item.id);
+          batch.update(ref, { order: idx });
+        });
+        await batch.commit();
+      };
+
+      const handleExpenseDrop = async (targetIndex) => {
+        if (draggedExpIndex === null || draggedExpIndex === targetIndex) {
+          setDraggedExpIndex(null);
+          setDragOverExpIndex(null);
+          return;
+        }
+        const reordered = [...expenses];
+        const [movedItem] = reordered.splice(draggedExpIndex, 1);
+        reordered.splice(targetIndex, 0, movedItem);
+
+        const updatedWithOrder = reordered.map((item, idx) => ({ ...item, order: idx }));
+        setExpenses(updatedWithOrder);
+        setDraggedExpIndex(null);
+        setDragOverExpIndex(null);
+
+        const batch = db.batch();
+        updatedWithOrder.forEach((item, idx) => {
+          if (!item.id.startsWith('exp-')) {
+            const ref = db.collection('expenses').doc(item.id);
+            batch.update(ref, { order: idx });
+          }
+        });
+        await batch.commit();
+      };
+
       const exportToCSV = (type) => {
         let csvContent = "";
         let fileName = "";
@@ -392,19 +546,6 @@
         link.download = fileName;
         link.click();
       };
-
-      const filteredProducts = useMemo(() => {
-        return products.filter(p => {
-          const searchMatch = p.name?.toLowerCase().includes(searchTerm.toLowerCase()) || p.category?.toLowerCase().includes(searchTerm.toLowerCase());
-          const catMatch = selectedCategory === 'All' || p.category === selectedCategory;
-          const totalStock = getProductStockTotal(p);
-          let stockMatch = true;
-          if (activeTab === 'stock_only') stockMatch = totalStock > 0;
-          else if (selectedStatus === 'available') stockMatch = totalStock > 0;
-          else if (selectedStatus === 'sold_out') stockMatch = totalStock === 0;
-          return searchMatch && catMatch && stockMatch;
-        });
-      }, [products, searchTerm, selectedCategory, selectedStatus, activeTab]);
 
       // Handlers para Prendas
       const openProductModal = (prod = null) => {
@@ -794,24 +935,69 @@
               </div>
             )}
 
-            {/* TAB: INVENTORY & STOCK ONLY (CON SCROLL HORIZONTAL EN VERTICAL) */}
+            {/* TAB: INVENTORY & STOCK ONLY */}
             {(activeTab === 'inventory' || activeTab === 'stock_only') && (
               <div className="space-y-4">
-                <div className="flex gap-2 flex-wrap items-center justify-between bg-white p-4 border rounded-2xl">
-                  <div className="flex gap-2 flex-wrap items-center w-full sm:w-auto">
-                    <input type="text" placeholder="Buscar prenda o color..." value={searchTerm} onChange={e => setSearchTerm(e.target.value)} className="h-10 px-3 border rounded-xl text-xs flex-1 sm:w-64" />
-                    <select value={selectedCategory} onChange={e => setSelectedCategory(e.target.value)} className="h-10 px-3 border rounded-xl text-xs">
+                <div className="bg-white p-4 border rounded-2xl space-y-3">
+                  <div className="flex gap-2 flex-wrap items-center">
+                    <input
+                      type="text"
+                      placeholder="Buscar prenda, color, talle o nota..."
+                      value={searchTerm}
+                      onChange={e => setSearchTerm(e.target.value)}
+                      className="h-10 px-3 border rounded-xl text-xs flex-1 min-w-[200px]"
+                    />
+                    <select value={selectedCategory} onChange={e => setSelectedCategory(e.target.value)} className="h-10 px-3 border rounded-xl text-xs bg-white">
                       <option value="All">Todas las Categorías</option>
                       {categories.map((c, i) => <option key={i} value={c}>{c}</option>)}
                     </select>
-                  </div>
-                  <div className="flex flex-col sm:flex-row sm:items-center gap-1 text-[11px] text-stone-400 italic">
-                    {canDragProducts && products.length > 1 && (
-                      <span>💡 Arrastrá las filas desde ⋮⋮ para reordenarlas</span>
+                    {activeTab === 'inventory' && (
+                      <select value={selectedStatus} onChange={e => setSelectedStatus(e.target.value)} className="h-10 px-3 border rounded-xl text-xs bg-white">
+                        <option value="All">Todo Stock</option>
+                        <option value="available">Con Stock</option>
+                        <option value="sold_out">Agotadas (0 u.)</option>
+                      </select>
                     )}
-                    <span className="sm:hidden text-amber-800 font-medium">👉 Deslizá la tabla hacia los costados para ver todas las columnas</span>
+                    <select value={productSortBy} onChange={e => setProductSortBy(e.target.value)} className="h-10 px-3 border rounded-xl text-xs bg-stone-50 font-medium text-stone-800">
+                      <option value="manual">Orden: Manual / Carga</option>
+                      <option value="name_asc">Nombre: A → Z</option>
+                      <option value="name_desc">Nombre: Z → A</option>
+                      <option value="stock_desc">Stock: Mayor a menor</option>
+                      <option value="stock_asc">Stock: Menor a mayor</option>
+                      <option value="price_desc">Precio Venta: Mayor a menor</option>
+                      <option value="price_asc">Precio Venta: Menor a mayor</option>
+                      <option value="cba_desc">Costo Cba: Mayor a menor</option>
+                      <option value="cba_asc">Costo Cba: Menor a mayor</option>
+                      <option value="flores_desc">Costo Flores: Mayor a menor</option>
+                      <option value="flores_asc">Costo Flores: Menor a mayor</option>
+                    </select>
+                    {(searchTerm || selectedCategory !== 'All' || selectedStatus !== 'All' || productSortBy !== 'manual') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchTerm('');
+                          setSelectedCategory('All');
+                          setSelectedStatus('All');
+                          setProductSortBy('manual');
+                        }}
+                        className="h-10 px-3 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold"
+                      >
+                        Limpiar
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex justify-between items-center text-[11px] text-stone-400">
+                    <span>Mostrando <strong className="text-stone-700">{filteredProducts.length}</strong> de {products.length} prendas</span>
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-1 italic">
+                      {canDragProducts && products.length > 1 && (
+                        <span>💡 Arrastrá las filas desde ⋮⋮ para reordenarlas</span>
+                      )}
+                      <span className="sm:hidden text-amber-800 font-medium">👉 Deslizá la tabla hacia los costados</span>
+                    </div>
                   </div>
                 </div>
+
                 <div className="bg-white border border-stone-200 rounded-2xl overflow-x-auto shadow-sm">
                   <table className="w-full min-w-[850px] text-left text-xs">
                     <thead>
@@ -829,7 +1015,7 @@
                     </thead>
                     <tbody className="divide-y divide-stone-100">
                       {filteredProducts.length === 0 ? (
-                        <tr><td colSpan={canDragProducts ? 9 : 8} className="py-8 text-center text-stone-400">No hay prendas registradas.</td></tr>
+                        <tr><td colSpan={canDragProducts ? 9 : 8} className="py-8 text-center text-stone-400">No hay prendas que coincidan con los filtros.</td></tr>
                       ) : (
                         filteredProducts.map((product, index) => {
                           const flores = parseFloat(product.costFlores) || 0;
@@ -959,18 +1145,61 @@
             {/* TAB: EXPENSES */}
             {activeTab === 'expenses' && (
               <div className="space-y-4">
-                <div className="flex justify-between items-center bg-white p-4 border rounded-2xl">
-                  <div>
-                    <h3 className="font-bold text-stone-900 text-sm">Gastos de Viaje y Logística</h3>
-                    <span className="text-[11px] text-stone-400">💡 Arrastrá las filas desde ⋮⋮ para cambiar el orden</span>
+                <div className="bg-white p-4 border rounded-2xl space-y-3">
+                  <div className="flex justify-between items-center gap-2 flex-wrap">
+                    <div>
+                      <h3 className="font-bold text-stone-900 text-sm">Gastos de Viaje y Logística</h3>
+                      <span className="text-[11px] text-stone-400">
+                        {canDragExpenses ? '💡 Arrastrá las filas desde ⋮⋮ para reordenar' : `Mostrando ${filteredExpenses.length} de ${expenses.length} gastos`}
+                      </span>
+                    </div>
+                    <button onClick={() => openExpenseModal()} className="px-4 py-2 bg-amber-900 text-white text-xs font-bold rounded-xl">+ Cargar Gasto</button>
                   </div>
-                  <button onClick={() => openExpenseModal()} className="px-4 py-2 bg-amber-900 text-white text-xs font-bold rounded-xl">+ Cargar Gasto</button>
+
+                  <div className="flex gap-2 flex-wrap items-center">
+                    <input
+                      type="text"
+                      placeholder="Buscar concepto o nota..."
+                      value={expenseSearch}
+                      onChange={e => setExpenseSearch(e.target.value)}
+                      className="h-10 px-3 border rounded-xl text-xs flex-1 min-w-[180px]"
+                    />
+                    <select value={selectedExpenseCategory} onChange={e => setSelectedExpenseCategory(e.target.value)} className="h-10 px-3 border rounded-xl text-xs bg-white">
+                      <option value="All">Todos los Rubros</option>
+                      <option value="Viaje">Viaje</option>
+                      <option value="Transporte">Transporte</option>
+                      <option value="Comida">Comida</option>
+                      <option value="Packaging">Packaging</option>
+                      <option value="Inversión">Inversión</option>
+                      <option value="Otros">Otros</option>
+                    </select>
+                    <select value={expenseSortBy} onChange={e => setExpenseSortBy(e.target.value)} className="h-10 px-3 border rounded-xl text-xs bg-stone-50 font-medium text-stone-800">
+                      <option value="manual">Orden: Manual / Carga</option>
+                      <option value="amount_desc">Importe: Mayor a menor</option>
+                      <option value="amount_asc">Importe: Menor a mayor</option>
+                      <option value="concept_asc">Concepto: A → Z</option>
+                    </select>
+                    {(expenseSearch || selectedExpenseCategory !== 'All' || expenseSortBy !== 'manual') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExpenseSearch('');
+                          setSelectedExpenseCategory('All');
+                          setExpenseSortBy('manual');
+                        }}
+                        className="h-10 px-3 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold"
+                      >
+                        Limpiar
+                      </button>
+                    )}
+                  </div>
                 </div>
+
                 <div className="bg-white border rounded-2xl overflow-x-auto shadow-sm">
                   <table className="w-full min-w-[650px] text-left text-xs">
                     <thead>
                       <tr className="border-b bg-[#F9F6F0] text-stone-600 font-medium">
-                        <th className="py-3 pl-3 pr-1 w-8"></th>
+                        {canDragExpenses && <th className="py-3 pl-3 pr-1 w-8"></th>}
                         <th className="py-3 px-4">Concepto</th>
                         <th className="py-3 px-3">Rubro</th>
                         <th className="py-3 px-3">Notas</th>
@@ -979,54 +1208,100 @@
                       </tr>
                     </thead>
                     <tbody className="divide-y">
-                      {expenses.map((e, index) => {
-                        const isDragging = draggedExpIndex === index;
-                        const isDragOver = dragOverExpIndex === index;
+                      {filteredExpenses.length === 0 ? (
+                        <tr><td colSpan={canDragExpenses ? 6 : 5} className="py-8 text-center text-stone-400">No hay gastos que coincidan con los filtros.</td></tr>
+                      ) : (
+                        filteredExpenses.map((e, index) => {
+                          const isDragging = draggedExpIndex === index;
+                          const isDragOver = dragOverExpIndex === index;
 
-                        return (
-                          <tr 
-                            key={e.id} 
-                            draggable
-                            onDragStart={() => setDraggedExpIndex(index)}
-                            onDragOver={(ev) => {
-                              ev.preventDefault();
-                              setDragOverExpIndex(index);
-                            }}
-                            onDragLeave={() => setDragOverExpIndex(null)}
-                            onDrop={() => handleExpenseDrop(index)}
-                            onDragEnd={() => { setDraggedExpIndex(null); setDragOverExpIndex(null); }}
-                            className={`h-12 transition-colors ${isDragging ? 'opacity-40 bg-amber-50' : 'hover:bg-stone-50'} ${isDragOver ? 'border-t-2 border-amber-700 bg-amber-50/50' : ''}`}
-                          >
-                            <td className="py-3 pl-3 pr-1 text-stone-400 cursor-grab active:cursor-grabbing select-none text-base" title="Arrastrar para reordenar">
-                              ⋮⋮
-                            </td>
-                            <td className="py-3 px-4 font-semibold">{e.concept}</td>
-                            <td className="py-3 px-3">{e.category}</td>
-                            <td className="py-3 px-3 text-stone-400">{e.notes || '-'}</td>
-                            <td className="py-3 px-4 text-right font-mono font-bold text-amber-900 whitespace-nowrap">${parseFloat(e.amount).toLocaleString('es-AR')}</td>
-                            <td className="py-3 px-4 text-right whitespace-nowrap">
-                              <button onClick={() => openExpenseModal(e)} className="p-1.5 bg-stone-100 rounded mr-1">✏️</button>
-                              <button onClick={() => handleDeleteExpense(e.id)} className="p-1.5 bg-rose-50 text-rose-600 rounded">🗑️</button>
-                            </td>
-                          </tr>
-                        );
-                      })}
+                          return (
+                            <tr 
+                              key={e.id} 
+                              draggable={canDragExpenses}
+                              onDragStart={() => canDragExpenses && setDraggedExpIndex(index)}
+                              onDragOver={(ev) => {
+                                if (!canDragExpenses) return;
+                                ev.preventDefault();
+                                setDragOverExpIndex(index);
+                              }}
+                              onDragLeave={() => setDragOverExpIndex(null)}
+                              onDrop={() => canDragExpenses && handleExpenseDrop(index)}
+                              onDragEnd={() => { setDraggedExpIndex(null); setDragOverExpIndex(null); }}
+                              className={`h-12 transition-colors ${isDragging ? 'opacity-40 bg-amber-50' : 'hover:bg-stone-50'} ${isDragOver ? 'border-t-2 border-amber-700 bg-amber-50/50' : ''}`}
+                            >
+                              {canDragExpenses && (
+                                <td className="py-3 pl-3 pr-1 text-stone-400 cursor-grab active:cursor-grabbing select-none text-base" title="Arrastrar para reordenar">
+                                  ⋮⋮
+                                </td>
+                              )}
+                              <td className="py-3 px-4 font-semibold">{e.concept}</td>
+                              <td className="py-3 px-3">{e.category}</td>
+                              <td className="py-3 px-3 text-stone-400">{e.notes || '-'}</td>
+                              <td className="py-3 px-4 text-right font-mono font-bold text-amber-900 whitespace-nowrap">${parseFloat(e.amount).toLocaleString('es-AR')}</td>
+                              <td className="py-3 px-4 text-right whitespace-nowrap">
+                                <button onClick={() => openExpenseModal(e)} className="p-1.5 bg-stone-100 rounded mr-1">✏️</button>
+                                <button onClick={() => handleDeleteExpense(e.id)} className="p-1.5 bg-rose-50 text-rose-600 rounded">🗑️</button>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
                     </tbody>
                   </table>
                 </div>
               </div>
             )}
 
-            {/* TAB: SALES (CON SCROLL HORIZONTAL EN VERTICAL) */}
+            {/* TAB: SALES */}
             {activeTab === 'sales' && (
               <div className="space-y-4">
-                <div className="flex justify-between items-center bg-white p-4 border rounded-2xl">
-                  <div>
-                    <h3 className="font-bold text-stone-900 text-sm">Historial de Ventas</h3>
-                    <span className="sm:hidden text-[11px] text-amber-800 font-medium">👉 Deslizá la tabla hacia los costados para ver todas las columnas</span>
+                <div className="bg-white p-4 border rounded-2xl space-y-3">
+                  <div className="flex justify-between items-center gap-2 flex-wrap">
+                    <div>
+                      <h3 className="font-bold text-stone-900 text-sm">Historial de Ventas</h3>
+                      <span className="text-[11px] text-stone-400">Mostrando <strong className="text-stone-700">{filteredSales.length}</strong> de {salesHistory.length} ventas</span>
+                    </div>
+                    <button onClick={() => exportToCSV('sales')} className="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-800 text-xs font-bold border border-emerald-200">📥 Exportar Ventas</button>
                   </div>
-                  <button onClick={() => exportToCSV('sales')} className="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-800 text-xs font-bold border border-emerald-200">📥 Exportar Ventas</button>
+
+                  <div className="flex gap-2 flex-wrap items-center">
+                    <input
+                      type="text"
+                      placeholder="Buscar prenda, color, talle o nota..."
+                      value={salesSearch}
+                      onChange={e => setSalesSearch(e.target.value)}
+                      className="h-10 px-3 border rounded-xl text-xs flex-1 min-w-[180px]"
+                    />
+                    <select value={selectedPaymentMethod} onChange={e => setSelectedPaymentMethod(e.target.value)} className="h-10 px-3 border rounded-xl text-xs bg-white">
+                      <option value="All">Todos los Medios de Pago</option>
+                      <option value="Efectivo">Efectivo</option>
+                      <option value="Transferencia Bancaria">Transferencia Bancaria</option>
+                      <option value="Tarjeta de Crédito">Tarjeta de Crédito</option>
+                    </select>
+                    <select value={salesSortBy} onChange={e => setSalesSortBy(e.target.value)} className="h-10 px-3 border rounded-xl text-xs bg-stone-50 font-medium text-stone-800">
+                      <option value="date_desc">Fecha: Más recientes</option>
+                      <option value="date_asc">Fecha: Más antiguas</option>
+                      <option value="total_desc">Total: Mayor a menor</option>
+                      <option value="total_asc">Total: Menor a mayor</option>
+                      <option value="qty_desc">Cantidad: Mayor a menor</option>
+                    </select>
+                    {(salesSearch || selectedPaymentMethod !== 'All' || salesSortBy !== 'date_desc') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSalesSearch('');
+                          setSelectedPaymentMethod('All');
+                          setSalesSortBy('date_desc');
+                        }}
+                        className="h-10 px-3 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold"
+                      >
+                        Limpiar
+                      </button>
+                    )}
+                  </div>
                 </div>
+
                 <div className="bg-white border rounded-2xl overflow-x-auto shadow-sm">
                   <table className="w-full min-w-[780px] text-left text-xs">
                     <thead>
@@ -1042,10 +1317,10 @@
                       </tr>
                     </thead>
                     <tbody className="divide-y">
-                      {salesHistory.length === 0 ? (
-                        <tr><td colSpan="8" className="py-8 text-center text-stone-400">No hay ventas registradas aún.</td></tr>
+                      {filteredSales.length === 0 ? (
+                        <tr><td colSpan="8" className="py-8 text-center text-stone-400">No hay ventas que coincidan con los filtros.</td></tr>
                       ) : (
-                        salesHistory.map((s) => (
+                        filteredSales.map((s) => (
                           <tr key={s.id} className="h-12 hover:bg-stone-50">
                             <td className="py-3 px-4 text-stone-500 font-mono whitespace-nowrap">{new Date(s.soldAt).toLocaleDateString('es-AR')}</td>
                             <td className="py-3 px-3 font-semibold">{s.productName}</td>
